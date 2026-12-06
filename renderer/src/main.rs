@@ -18,7 +18,8 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope, UIA_ClassNamePropertyId, TreeScope_Descendants,
+    CUIAutomation, IUIAutomation, TreeScope, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, TreeScope_Descendants,
 };
 use windows::core::{BSTR, VARIANT};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -238,6 +239,143 @@ unsafe fn uia_clock_width(tray: HWND, bar_right: i32) -> Option<i32> {
     }
 }
 
+// Win11 原生任务栏图标块（开始按钮 + 固定/运行中应用）为 XAML 绘制、无 HWND，
+// 用 UIA 实测：取任务栏条带内所有 Button 元素，排除 SystemTray.* 托盘按钮，
+// 得到图标块左右缘。结果带 TTL 缓存（固定/启动应用会改变块宽），
+// UIA 失败时回退到上一次成功值。单个元素取属性失败只跳过该元素，不中断整体测量。
+static ICON_BLOCK: std::sync::Mutex<Option<((i32, i32), f64)>> = std::sync::Mutex::new(None);
+
+// 诊断日志：仅当 %TEMP%\lyric-relay-debug.log 已存在时追加写入（删文件即关闭）
+fn dbg_log(s: &str) {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetTempPathW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return;
+    }
+    let dir = String::from_utf16_lossy(&buf[..n]);
+    let f = dir.to_owned() + "lyric-relay-debug.log";
+    if !std::path::Path::new(&f).exists() {
+        return;
+    }
+    if let Ok(mut h) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        use std::io::Write;
+        let _ = h.write_all(s.as_bytes());
+        let _ = h.write_all(b"\n");
+    }
+}
+
+unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, i32)> {
+    let now = now_ms();
+    let cached = *ICON_BLOCK.lock().unwrap();
+    if let Some(((l, r), ts)) = cached {
+        if now - ts < 2000.0 {
+            return Some((l, r));
+        }
+    }
+    let measure = || -> Option<(i32, i32)> {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let uia: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+            Ok(v) => v,
+            Err(e) => {
+                dbg_log(&format!("cocreate err {:?}", e));
+                return None;
+            }
+        };
+        let root = match uia.ElementFromHandle(tray) {
+            Ok(v) => v,
+            Err(e) => {
+                dbg_log(&format!("elemfromhandle err {:?}", e));
+                return None;
+            }
+        };
+        let cond = match uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ButtonControlTypeId.0),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                dbg_log(&format!("cond err {:?}", e));
+                return None;
+            }
+        };
+        let arr = match root.FindAll(TreeScope_Descendants, &cond) {
+            Ok(v) => v,
+            Err(e) => {
+                dbg_log(&format!("findall err {:?}", e));
+                return None;
+            }
+        };
+        let n = match arr.Length() {
+            Ok(v) => v,
+            Err(e) => {
+                dbg_log(&format!("length err {:?}", e));
+                return None;
+            }
+        };
+        let mut left = i32::MAX;
+        let mut right = i32::MIN;
+        let mut skipped = 0i32;
+        for i in 0..n {
+            let Ok(e) = arr.GetElement(i) else {
+                skipped += 1;
+                continue;
+            };
+            // 单个元素属性读取失败只跳过，不中断（UIA 偶发针对瞬时元素报错）
+            let cls = match e.CurrentClassName() {
+                Ok(c) => c.to_string(),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if cls.starts_with("SystemTray") {
+                continue;
+            }
+            let r = match e.CurrentBoundingRectangle() {
+                Ok(v) => v,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            // 必须完整落在任务栏条带内（排除溢出菜单、弹出层等）
+            if r.left < tb.left - 4
+                || r.right > tb.right + 4
+                || r.top < tb.top - 4
+                || r.bottom > tb.bottom + 4
+            {
+                continue;
+            }
+            // 托盘区内的按钮一律排除（Win10 托盘按钮类名不带 SystemTray 前缀，
+            // 靠 tray_left 边界过滤，保证联合 HWND 结果时不会被撑宽）
+            if r.right >= tray_left - 2 {
+                continue;
+            }
+            left = left.min(r.left);
+            right = right.max(r.right);
+        }
+        dbg_log(&format!(
+            "measure n={} skipped={} block={}..{} tb={}..{}",
+            n, skipped, left, right, tb.left, tb.right
+        ));
+        if right > left && right - left < (tb.right - tb.left) {
+            Some((left, right))
+        } else {
+            None
+        }
+    };
+    match measure() {
+        Some(v) => {
+            *ICON_BLOCK.lock().unwrap() = Some((v, now));
+            Some(v)
+        }
+        None => cached.map(|(v, _)| v),
+    }
+}
+
 // 递归查找指定类名的后代窗口（Start 等窗口可能不在直接子层）
 struct DescSearch {
     class: &'static str,
@@ -263,10 +401,10 @@ unsafe fn find_descendant(root: HWND, class: &'static str) -> HWND {
     d.found
 }
 
-// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘, 图标块左缘, 图标块右缘)
-unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, i32, i32)> {
+// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘, 图标块(可能未知), 托盘HWND)
+unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>, HWND)> {
     unsafe {
-        let mut cb_data: (Option<(RECT, i32, i32, i32)>, i64, *const RECT) =
+        let mut cb_data: (Option<(RECT, i32, Option<(i32, i32)>, HWND)>, i64, *const RECT) =
             (None, -1i64, monitor as *const RECT);
         let pdata = &mut cb_data as *mut _ as isize;
         let _ = EnumWindows(Some(tray_cb), LPARAM(pdata));
@@ -276,8 +414,11 @@ unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, i32, i32)> {
 
 unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe {
-        let (found, best_area, monitor) =
-            &mut *(data.0 as *mut (Option<(RECT, i32, i32, i32)>, i64, *const RECT));
+        let (found, best_area, monitor) = &mut *(data.0 as *mut (
+            Option<(RECT, i32, Option<(i32, i32)>, HWND)>,
+            i64,
+            *const RECT,
+        ));
         let mut cls = [0u16; 64];
         let n = GetClassNameW(hwnd, &mut cls) as usize;
         if n == 0 {
@@ -333,12 +474,13 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                 }
             }
             // 图标块边界：优先实测经典结构（Win10 / StartAllBack 类替换壳）的
-            // Start 按钮与任务按钮条 HWND；纯 Win11 XAML 无这些窗口时，
-            // 退化为按 Start 按钮 + 屏幕中线对称估算。
+            // Start 按钮与任务按钮条 HWND。Win11 原生 XAML 下可能残留同名但
+            // 已隐藏的 legacy 窗口，其 rect 是过期的陈旧值，必须要求窗口可见
+            // 才可信；不可信时交给 compute_geometry 走 UIA 实测。
             let center = (mon.left + mon.right) / 2;
             let mut start_rc: Option<RECT> = None;
             let start = find_descendant(hwnd, "Start");
-            if !start.is_invalid() {
+            if !start.is_invalid() && IsWindowVisible(start).as_bool() {
                 let mut src = RECT::default();
                 if GetWindowRect(start, &mut src).is_ok() && src.right > src.left {
                     start_rc = Some(src);
@@ -347,7 +489,7 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
             let mut strip_rc: Option<RECT> = None;
             for cls in ["MSTaskSwWClass", "ReBarWindow32"] {
                 let h = find_descendant(hwnd, cls);
-                if !h.is_invalid() {
+                if !h.is_invalid() && IsWindowVisible(h).as_bool() {
                     let mut sr = RECT::default();
                     if GetWindowRect(h, &mut sr).is_ok() && sr.right > sr.left {
                         strip_rc = Some(sr);
@@ -355,18 +497,16 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                     }
                 }
             }
-            let (mut icon_left, mut icon_right) = match (start_rc, strip_rc) {
-                (Some(s), Some(t)) => (s.left.min(t.left), s.right.max(t.right)),
-                (None, Some(t)) => (t.left, t.right),
-                (Some(s), None) => (s.left, (2 * center - s.left).max(s.right)),
-                (None, None) => (center - 150, center + 150),
+            let ib = match (start_rc, strip_rc) {
+                (Some(s), Some(t)) => Some((s.left.min(t.left), s.right.max(t.right))),
+                (None, Some(t)) => Some((t.left, t.right)),
+                (Some(s), None) => Some((s.left, (2 * center - s.left).max(s.right))),
+                // Win11 原生 XAML：无 HWND 可测，标记未知，由 compute_geometry
+                // 在 EnumWindows 回调之外做 UIA 实测（回调内做跨进程 UIA 调用
+                // 存在重入超时风险，会导致测量整体失败）
+                (None, None) => None,
             };
-            // 兜底：非法值退回旧估算
-            if icon_right <= icon_left {
-                icon_left = center - 150;
-                icon_right = center + 150;
-            }
-            *found = Some((rc, tray_left, icon_left, icon_right));
+            *found = Some((rc, tray_left, ib, hwnd));
         }
         true.into()
     }
@@ -390,7 +530,7 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
         mons.iter().find(|m| m.primary).unwrap_or(&mons[0])
     };
 
-    let Some((tb, tray_left, icon_left, icon_right)) = find_taskbar(&mon.rect) else {
+    let Some((tb, tray_left, ib, tb_hwnd)) = find_taskbar(&mon.rect) else {
         return Geometry::default();
     };
 
@@ -400,6 +540,24 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
     if vis_w < 50 || vis_h < 8 {
         return Geometry::default();
     }
+
+    // 图标块边界：HWND 实测与 UIA 实测取并集。
+    // Win11 24H2+ 残留可见的 legacy ReBarWindow32/MSTaskSwWClass，其 rect 只
+    // 覆盖图标块的一部分（不完整但合法），单信任 HWND 会把歌词条左缘推到图标
+    // 中间；Win10/替换壳下两者一致或 HWND 更准。并集只会更保守（避开更多图标），
+    // 两者都拿不到才退回"中心±150"旧估算。
+    let center = (mon.rect.left + mon.rect.right) / 2;
+    let ib_hwnd = ib.filter(|(l, r)| r > l);
+    let ib_uia = uia_icon_block(tb_hwnd, &tb, tray_left);
+    let (icon_left, icon_right) = match (ib_hwnd, ib_uia) {
+        (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            dbg_log("icon guess center+-150");
+            (center - 150, center + 150)
+        }
+    };
 
     let (region_left, region_right) = if state.cfg.side == "left" {
         (tb.left + 8, icon_left - 8)

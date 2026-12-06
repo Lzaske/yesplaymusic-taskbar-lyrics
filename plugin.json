@@ -1,0 +1,93 @@
+{
+  "id": "taskbar-lyrics",
+  "name": "任务栏歌词",
+  "version": "0.1.0",
+  "description": "任务栏歌词：随 YesPlayMusic 自动启停，把播放页歌词以列滚动方式贴到任务栏覆盖条，当前行居中高亮，支持翻译行与单/双行模式。",
+  "author": "Taskbar Lyrics",
+  "repository": "https://github.com/sivx95/ypm-plugin-taskbar-lyrics",
+  "icon": "icon.png",
+  "minAppVersion": "3.1.0",
+  "main": "index.js",
+  "permissions": {
+    "player": ["state", "lyrics"],
+    "network": ["127.0.0.1"],
+    "process": ["renderer/lyric-relay.exe"]
+  },
+  "settings": [
+    {
+      "key": "screen",
+      "label": "屏幕",
+      "type": "select",
+      "default": "",
+      "help": "选择显示歌词的屏幕",
+      "options": [
+        { "value": "", "label": "主屏幕" },
+        { "value": "2", "label": "副屏幕" }
+      ]
+    },
+    {
+      "key": "side",
+      "label": "任务栏区域",
+      "type": "select",
+      "default": "",
+      "options": [
+        { "value": "left", "label": "左侧" },
+        { "value": "", "label": "右侧" }
+      ]
+    },
+    {
+      "key": "textAlign",
+      "label": "内容对齐",
+      "type": "select",
+      "default": "",
+      "options": [
+        { "value": "", "label": "左对齐" },
+        { "value": "center", "label": "居中对齐" },
+        { "value": "right", "label": "右对齐" }
+      ]
+    },
+    {
+      "key": "mode",
+      "label": "显示模式",
+      "type": "select",
+      "options": [
+        { "value": "", "label": "双行" },
+        { "value": "single", "label": "单行" }
+      ]
+    },
+    {
+      "key": "translation",
+      "label": "显示翻译",
+      "type": "select",
+      "options": [
+        { "value": "", "label": "开" },
+        { "value": "off", "label": "关" }
+      ]
+    },
+    {
+      "key": "fontSize",
+      "label": "字号",
+      "type": "select",
+      "default": "20",
+      "help": "设置主行字号，副行同步缩放",
+      "options": [
+        { "value": "12", "label": "12" },
+        { "value": "14", "label": "14" },
+        { "value": "16", "label": "16" },
+        { "value": "18", "label": "18" },
+        { "value": "20", "label": "20" },
+        { "value": "24", "label": "24" },
+        { "value": "28", "label": "28" }
+      ]
+    },
+    {
+      "key": "empty",
+      "label": "无歌词时",
+      "type": "select",
+      "options": [
+        { "value": "", "label": "隐藏" },
+        { "value": "title", "label": "显示「歌名 - 歌手」" }
+      ]
+    }
+  ]
+}

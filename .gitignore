@@ -1,0 +1,11 @@
+# 编译产物
+renderer/target/
+renderer/lyric-relay.exe
+dist/
+
+# 本地便携工具链（如有）
+.toolchain/
+
+# 杂项
+*.log
+.screenshots/

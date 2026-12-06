@@ -17,6 +17,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
 };
@@ -1152,7 +1155,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-// 解析命令行 --parent <pid>（由插件传入播放器主进程 PID）
+// 解析命令行 --parent <pid>（可选覆盖）
 fn parse_parent_arg() -> Option<u32> {
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -1167,13 +1170,45 @@ fn parse_parent_arg() -> Option<u32> {
     None
 }
 
+// 通过进程快照查询直接父进程 PID（插件由播放器主进程 host.spawn 直接派生）。
+// 不在 JS 侧传 PID：YPM 的 QuickJS 环境没有 process 对象。
+fn parent_pid() -> Option<u32> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        let me = std::process::id();
+        let mut pid = 0u32;
+        if Process32First(snap, &mut entry as *mut PROCESSENTRY32).is_ok() {
+            loop {
+                if entry.th32ProcessID == me {
+                    pid = entry.th32ParentProcessID;
+                    break;
+                }
+                if Process32Next(snap, &mut entry as *mut PROCESSENTRY32).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        if pid != 0 && pid != me {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // --parent <pid>：监控播放器主进程生命周期，播放器退出时自动退出，
-        // 避免歌词覆盖窗残留在任务栏上（host.spawn 的子进程不会随父进程退出）
-        if let Some(ppid) = parse_parent_arg() {
+        // 监控播放器主进程生命周期，播放器退出时自动退出，
+        // 避免歌词覆盖窗残留在任务栏上（host.spawn 的子进程不会随父进程退出）。
+        // --parent 显式指定优先，否则自动取直接父进程。
+        if let Some(ppid) = parse_parent_arg().or_else(parent_pid) {
             let main_tid = GetCurrentThreadId();
             std::thread::spawn(move || unsafe {
                 const SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);

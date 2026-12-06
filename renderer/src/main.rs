@@ -17,6 +17,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
+};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
     UIA_ControlTypePropertyId, TreeScope_Descendants,
@@ -1149,9 +1152,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+// 解析命令行 --parent <pid>（由插件传入播放器主进程 PID）
+fn parse_parent_arg() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i + 1 < args.len() {
+        if args[i] == "--parent" {
+            if let Ok(p) = args[i + 1].parse::<u32>() {
+                return Some(p);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // --parent <pid>：监控播放器主进程生命周期，播放器退出时自动退出，
+        // 避免歌词覆盖窗残留在任务栏上（host.spawn 的子进程不会随父进程退出）
+        if let Some(ppid) = parse_parent_arg() {
+            let main_tid = GetCurrentThreadId();
+            std::thread::spawn(move || unsafe {
+                const SYNCHRONIZE: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(0x0010_0000);
+                if let Ok(h) = OpenProcess(SYNCHRONIZE, false, ppid) {
+                    WaitForSingleObject(h, INFINITE);
+                    let _ = CloseHandle(h);
+                }
+                // 父进程已退出，或句柄打开失败（父进程不存在）：一并视为已退出
+                let _ = PostThreadMessageW(main_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            });
+        }
 
         // 屏幕列表 -> stdout 第一行，供插件 toast 提示
         let mons = enum_monitors();

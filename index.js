@@ -30,7 +30,8 @@ async function ensureProc() {
   spawnTries++;
   try {
     // 相对插件目录的路径，已在 permissions.process 声明
-    proc = await host.spawn("renderer/lyric-relay.exe", []);
+    // --parent：渲染端监控播放器主进程，播放器退出时歌词窗随之退出
+    proc = await host.spawn("renderer/lyric-relay.exe", ["--parent", String(process.pid)]);
     lastCfg = ""; // 新进程是空配置，强制重推一次设置
   } catch (e) {
     proc = null;

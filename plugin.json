@@ -1,7 +1,7 @@
 {
   "id": "taskbar-lyrics",
   "name": "任务栏歌词",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "任务栏歌词：随 YesPlayMusic 自动启停，把播放页歌词以列滚动方式贴到任务栏覆盖条，当前行居中高亮，支持翻译行与单/双行模式。",
   "author": "Taskbar Lyrics",
   "repository": "https://github.com/sivx95/ypm-plugin-taskbar-lyrics",
@@ -71,12 +71,12 @@
       "default": "20",
       "help": "设置主行字号，副行同步缩放",
       "options": [
-        { "value": "12", "label": "12" },
-        { "value": "14", "label": "14" },
         { "value": "16", "label": "16" },
         { "value": "18", "label": "18" },
         { "value": "20", "label": "20" },
+        { "value": "22", "label": "22" },
         { "value": "24", "label": "24" },
+        { "value": "26", "label": "26" },
         { "value": "28", "label": "28" }
       ]
     },

@@ -21,6 +21,10 @@ function readCfg() {
     translation: host.setting("translation"),
     fontSize: host.setting("fontSize"),
     empty: host.setting("empty"),
+    fontFamily: host.setting("fontFamily"),
+    fontCustom: host.setting("fontCustom"),
+    colorMode: host.setting("colorMode"),
+    colorValue: host.setting("colorValue"),
   };
 }
 

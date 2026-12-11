@@ -1,7 +1,7 @@
 {
   "id": "taskbar-lyrics",
   "name": "任务栏歌词",
-  "version": "0.1.1",
+  "version": "0.1.5",
   "description": "任务栏歌词：随 YesPlayMusic 自动启停，把播放页歌词以列滚动方式贴到任务栏覆盖条，当前行居中高亮，支持翻译行与单/双行模式。",
   "author": "Taskbar Lyrics",
   "repository": "https://github.com/sivx95/ypm-plugin-taskbar-lyrics",
@@ -40,8 +40,10 @@
       "label": "内容对齐",
       "type": "select",
       "default": "",
+      "help": "「自动」会贴着图标块一侧：右侧区域紧接应用图标，左侧区域紧接 Windows 徽标，不会压住天气小组件",
       "options": [
-        { "value": "", "label": "左对齐" },
+        { "value": "", "label": "自动（贴近图标一侧）" },
+        { "value": "left", "label": "左对齐" },
         { "value": "center", "label": "居中对齐" },
         { "value": "right", "label": "右对齐" }
       ]
@@ -79,6 +81,60 @@
         { "value": "26", "label": "26" },
         { "value": "28", "label": "28" }
       ]
+    },
+    {
+      "key": "fontFamily",
+      "label": "字体",
+      "type": "select",
+      "default": "",
+      "help": "歌词使用的字体。选「自定义」时填下方字体名",
+      "options": [
+        { "value": "", "label": "跟随系统（微软雅黑 UI）" },
+        { "value": "Microsoft YaHei UI", "label": "微软雅黑 UI" },
+        { "value": "Microsoft YaHei", "label": "微软雅黑" },
+        { "value": "DengXian", "label": "等线" },
+        { "value": "SimSun", "label": "宋体" },
+        { "value": "SimHei", "label": "黑体" },
+        { "value": "KaiTi", "label": "楷体" },
+        { "value": "FangSong", "label": "仿宋" },
+        { "value": "Segoe UI", "label": "Segoe UI" },
+        { "value": "Consolas", "label": "Consolas" },
+        { "value": "Noto Sans SC", "label": "Noto Sans SC" },
+        { "value": "Microsoft JhengHei UI", "label": "微软正黑 UI" },
+        { "value": "custom", "label": "自定义（见下方）" }
+      ]
+    },
+    {
+      "key": "fontCustom",
+      "label": "自定义字体名",
+      "type": "text",
+      "default": "",
+      "help": "填系统里已安装的字体名（如「思源黑体 CN」），留空则用上方选择。打开「字体设置」可查看准确名称"
+    },
+    {
+      "key": "colorMode",
+      "label": "歌词颜色",
+      "type": "select",
+      "default": "",
+      "help": "「自动」会按任务栏深浅自动切换黑/白字；也可选固定色，或用下方自定义颜色覆盖",
+      "options": [
+        { "value": "", "label": "自动（跟随任务栏）" },
+        { "value": "white", "label": "纯白" },
+        { "value": "black", "label": "纯黑" },
+        { "value": "#FFCC33", "label": "暖黄" },
+        { "value": "#4FC3F7", "label": "天蓝" },
+        { "value": "#FF7AB6", "label": "粉红" },
+        { "value": "#6EE7B7", "label": "薄荷绿" },
+        { "value": "#FF8A4C", "label": "橙色" },
+        { "value": "#C084FC", "label": "浅紫" }
+      ]
+    },
+    {
+      "key": "colorValue",
+      "label": "自定义颜色",
+      "type": "text",
+      "default": "",
+      "help": "十六进制颜色，如 #FFD24D 或 #fff；填写后覆盖上方「歌词颜色」，留空则不生效"
     },
     {
       "key": "empty",

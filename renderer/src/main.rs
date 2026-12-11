@@ -15,11 +15,13 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
 };
@@ -32,6 +34,12 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, 
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS_NAME: &str = "LyricRelayOverlay";
+// 图标按钮聚簇的最大水平间隙（逻辑像素，按任务栏 DPI 换算成物理像素）。
+// 同一块内的按钮彼此相邻（通常 0–4 DIP），分离的按钮（如 Win11 最左端的
+// 「小组件 / 天气」、Win10 的「新闻和兴趣」）间隙远大于此值。
+const CLUSTER_GAP_LOGICAL: i32 = 10;
+// 歌词区与图标块 / 托盘 / 天气小组件之间保留的空白（逻辑像素）
+const EDGE_GAP_LOGICAL: i32 = 8;
 const WM_DATA: u32 = WM_APP + 1;
 const TIMER_ANIM: usize = 1;
 const TIMER_GEO: usize = 2;
@@ -69,6 +77,10 @@ struct Config {
     translation: String, // "" = on, "off"
     font_size: String,   // "" = 16
     empty: String,       // "" = hide, "title"
+    font_family: String, // "" = 跟随系统，其他 = 字体族名
+    font_custom: String, // 非空时覆盖 font_family（允许填系统里任意字体名）
+    color_mode: String,  // "" = 自动，其余为命名色或 #RRGGBB
+    color_value: String, // 非空且合法时覆盖 color_mode
 }
 
 #[derive(Clone)]
@@ -108,6 +120,19 @@ struct Geometry {
     region_right: i32,
     top: i32,
     height: i32,
+    // 任务栏背景是否浅色（决定用近黑字还是白字）
+    light: bool,
+    // 任务栏所在屏幕的 DPI（96 = 100%），用于字号与间距换算
+    dpi: i32,
+}
+
+// UIA 实测的图标块，以及它两侧独立按钮簇的边界
+#[derive(Clone, Copy, Debug)]
+struct IconBlock {
+    left: i32,
+    right: i32,
+    left_obstacle: i32,  // 块左侧独立簇的右缘（i32::MIN = 无）
+    right_obstacle: i32, // 块右侧独立簇的左缘（i32::MAX = 无）
 }
 
 struct DrawCtx {
@@ -249,7 +274,8 @@ unsafe fn uia_clock_width(tray: HWND, bar_right: i32) -> Option<i32> {
 // 用 UIA 实测：取任务栏条带内所有 Button 元素，排除 SystemTray.* 托盘按钮，
 // 得到图标块左右缘。结果带 TTL 缓存（固定/启动应用会改变块宽），
 // UIA 失败时回退到上一次成功值。单个元素取属性失败只跳过该元素，不中断整体测量。
-static ICON_BLOCK: std::sync::Mutex<Option<((i32, i32), f64)>> = std::sync::Mutex::new(None);
+static ICON_BLOCK: std::sync::Mutex<Option<(isize, IconBlock, f64)>> =
+    std::sync::Mutex::new(None);
 
 // 诊断日志：仅当 %TEMP%\lyric-relay-debug.log 已存在时追加写入（删文件即关闭）
 fn dbg_log(s: &str) {
@@ -270,15 +296,22 @@ fn dbg_log(s: &str) {
     }
 }
 
-unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, i32)> {
+unsafe fn uia_icon_block(
+    tray: HWND,
+    tb: &RECT,
+    tray_left: i32,
+    gap: i32,
+    prefer_x: i32,
+) -> Option<IconBlock> {
     let now = now_ms();
+    let key = tray.0 as isize;
     let cached = *ICON_BLOCK.lock().unwrap();
-    if let Some(((l, r), ts)) = cached {
-        if now - ts < 2000.0 {
-            return Some((l, r));
+    if let Some((h, v, ts)) = cached {
+        if h == key && now - ts < 2000.0 {
+            return Some(v);
         }
     }
-    let measure = || -> Option<(i32, i32)> {
+    let measure = || -> Option<IconBlock> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let uia: IUIAutomation = match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
             Ok(v) => v,
@@ -318,8 +351,7 @@ unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, 
                 return None;
             }
         };
-        let mut left = i32::MAX;
-        let mut right = i32::MIN;
+        let mut rects: Vec<(i32, i32)> = Vec::new();
         let mut skipped = 0i32;
         for i in 0..n {
             let Ok(e) = arr.GetElement(i) else {
@@ -360,25 +392,191 @@ unsafe fn uia_icon_block(tray: HWND, tb: &RECT, tray_left: i32) -> Option<(i32, 
             if r.right >= tray_left - 2 {
                 continue;
             }
-            left = left.min(r.left);
-            right = right.max(r.right);
+            rects.push((r.left, r.right));
         }
+
+        // 按水平连续性聚簇。同一块内的按钮彼此相邻（0–4 DIP），而 Win11 最左端的
+        // 「小组件 / 天气」、Win10 的「新闻和兴趣」与主图标块之间有大段空隙。
+        // 若直接取 min/max，图标块会被撑到屏幕左缘，左侧歌词区变成负数。
+        rects.sort_unstable();
+        let gap = gap.max(4);
+        let mut groups: Vec<(i32, i32, usize)> = Vec::new();
+        for (l, rr) in rects {
+            match groups.last_mut() {
+                Some(g) if l - g.1 <= gap => {
+                    g.1 = g.1.max(rr);
+                    g.2 += 1;
+                }
+                _ => groups.push((l, rr, 1)),
+            }
+        }
+        if groups.is_empty() {
+            dbg_log(&format!(
+                "measure n={} skipped={} block=none tb={}..{}",
+                n, skipped, tb.left, tb.right
+            ));
+            return None;
+        }
+        // 选图标块：优先「跨越任务栏水平中心」的那簇（Win11 居中任务栏、Win10
+        // 居中/靠左任务栏都成立），再看按钮数量、块宽。不依赖开始按钮的类名或
+        // 多语言显示名，避免不同系统/汉化壳差异。
+        let mut best_idx = 0usize;
+        let mut best_key = (0u8, 0usize, 0i32);
+        for (i, g) in groups.iter().enumerate() {
+            let center_hit = if g.0 <= prefer_x && prefer_x <= g.1 { 1u8 } else { 0u8 };
+            let key = (center_hit, g.2, g.1 - g.0);
+            if key > best_key {
+                best_key = key;
+                best_idx = i;
+            }
+        }
+        let (left, right) = (groups[best_idx].0, groups[best_idx].1);
+        // 图标块两侧其他聚簇的边界（Win11 最左端「小组件/天气」、Win10 最右端
+        // 「新闻和兴趣」等）：歌词区必须避开它们，否则会盖住这些小组件。
+        let left_obstacle = groups[..best_idx].iter().map(|g| g.1).max();
+        let right_obstacle = groups[best_idx + 1..].iter().map(|g| g.0).min();
+
         dbg_log(&format!(
-            "measure n={} skipped={} block={}..{} tb={}..{}",
-            n, skipped, left, right, tb.left, tb.right
+            "measure n={} skipped={} gap={} prefer={} block={}..{} obs={:?}/{:?} tb={}..{}",
+            n,
+            skipped,
+            gap,
+            prefer_x,
+            left,
+            right,
+            left_obstacle,
+            right_obstacle,
+            tb.left,
+            tb.right
         ));
         if right > left && right - left < (tb.right - tb.left) {
-            Some((left, right))
+            Some(IconBlock {
+                left,
+                right,
+                left_obstacle: left_obstacle.unwrap_or(i32::MIN),
+                right_obstacle: right_obstacle.unwrap_or(i32::MAX),
+            })
         } else {
             None
         }
     };
     match measure() {
         Some(v) => {
-            *ICON_BLOCK.lock().unwrap() = Some((v, now));
+            *ICON_BLOCK.lock().unwrap() = Some((key, v, now));
             Some(v)
         }
-        None => cached.map(|(v, _)| v),
+        None => cached.and_then(|(h, v, _)| if h == key { Some(v) } else { None }),
+    }
+}
+
+// 任务栏背景亮度：Win11 浅色任务栏是浅灰/浅蓝，纯白歌词几乎看不见。
+// 用 PrintWindow 抓任务栏窗口自身（不含本覆盖窗）在歌词区域的平均亮度，
+// 决定用白字还是近黑字。2 秒缓存，失败时沿用上次结果（默认按深色处理）。
+static TASK_LIGHT: std::sync::Mutex<Option<(bool, f64, i32, i32)>> = std::sync::Mutex::new(None);
+
+// 系统主题兜底：PrintWindow 在替换壳 / 某些合成器配置上可能失败，
+// 此时读注册表 SystemUsesLightTheme（Win10/11 通用，1 = 浅色任务栏）
+static THEME_LIGHT: std::sync::Mutex<Option<(bool, f64)>> = std::sync::Mutex::new(None);
+
+fn system_taskbar_light() -> Option<bool> {
+    unsafe {
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let st = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut _ as *mut c_void),
+            Some(&mut size),
+        );
+        if st.0 == 0 {
+            Some(data != 0)
+        } else {
+            None
+        }
+    }
+}
+
+fn cached_light() -> bool {
+    // 最近一次实测优先（任务栏可能被壁纸染色，比主题值更准）
+    if let Some((l, _, _, _)) = *TASK_LIGHT.lock().unwrap() {
+        return l;
+    }
+    let now = now_ms();
+    let mut t = THEME_LIGHT.lock().unwrap();
+    if let Some((l, ts)) = *t {
+        if now - ts < 5000.0 {
+            return l;
+        }
+    }
+    let l = system_taskbar_light().unwrap_or(false);
+    *t = Some((l, now));
+    l
+}
+
+unsafe fn taskbar_is_light(
+    tb: HWND,
+    tb_rect: &RECT,
+    region_left: i32,
+    region_right: i32,
+) -> Option<bool> {
+    unsafe {
+        let now = now_ms();
+        if let Some((light, ts, l, r)) = *TASK_LIGHT.lock().unwrap() {
+            if now - ts < 2000.0 && l == region_left && r == region_right {
+                return Some(light);
+            }
+        }
+        let w = tb_rect.right - tb_rect.left;
+        let h = tb_rect.bottom - tb_rect.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen_dc = GetDC(HWND::default());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
+            .unwrap_or(HBITMAP::default());
+        let old = SelectObject(mem_dc, bmp);
+        let ok = PrintWindow(tb, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+        let mut sum = 0f64;
+        let mut cnt = 0f64;
+        if ok && !bits.is_null() {
+            let x0 = (region_left - tb_rect.left).clamp(0, w);
+            let x1 = (region_right - tb_rect.left).clamp(x0, w);
+            let y0 = h / 6;
+            let y1 = (h - h / 6).max(y0);
+            let px = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = px[(y * w + x) as usize];
+                    let r = (c & 0xFF) as f64;
+                    let g = ((c >> 8) & 0xFF) as f64;
+                    let b = ((c >> 16) & 0xFF) as f64;
+                    sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                    cnt += 1.0;
+                }
+            }
+        }
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        if cnt < 1.0 {
+            return None;
+        }
+        let light = sum / cnt > 140.0;
+        *TASK_LIGHT.lock().unwrap() = Some((light, now, region_left, region_right));
+        Some(light)
     }
 }
 
@@ -407,10 +605,10 @@ unsafe fn find_descendant(root: HWND, class: &'static str) -> HWND {
     d.found
 }
 
-// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘, 图标块(可能未知), 托盘HWND)
-unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>, HWND)> {
+// 找到覆盖 monitor 的 Shell_TrayWnd：(任务栏rect, 托盘左缘, 图标块(可能未知), 任务栏HWND, 是否副屏任务栏)
+unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>, HWND, bool)> {
     unsafe {
-        let mut cb_data: (Option<(RECT, i32, Option<(i32, i32)>, HWND)>, i64, *const RECT) =
+        let mut cb_data: (Option<(RECT, i32, Option<(i32, i32)>, HWND, bool)>, i64, *const RECT) =
             (None, -1i64, monitor as *const RECT);
         let pdata = &mut cb_data as *mut _ as isize;
         let _ = EnumWindows(Some(tray_cb), LPARAM(pdata));
@@ -421,7 +619,7 @@ unsafe fn find_taskbar(monitor: &RECT) -> Option<(RECT, i32, Option<(i32, i32)>,
 unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe {
         let (found, best_area, monitor) = &mut *(data.0 as *mut (
-            Option<(RECT, i32, Option<(i32, i32)>, HWND)>,
+            Option<(RECT, i32, Option<(i32, i32)>, HWND, bool)>,
             i64,
             *const RECT,
         ));
@@ -431,7 +629,8 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
             return true.into();
         }
         let name = String::from_utf16_lossy(&cls[..n.min(63)]);
-        if name != "Shell_TrayWnd" && !name.starts_with("Shell_SecondaryTrayWnd") {
+        let secondary = name.starts_with("Shell_SecondaryTrayWnd");
+        if name != "Shell_TrayWnd" && !secondary {
             return true.into();
         }
         if !IsWindowVisible(hwnd).as_bool() {
@@ -448,8 +647,10 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
         let area = (ix * iy) as i64;
         if area > *best_area {
             *best_area = area;
-            // 托盘左缘
-            let mut tray_left = rc.right - 200;
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let px = |v: i32| (v * dpi + 48) / 96;
+            // 托盘左缘：优先 TrayNotifyWnd 实测，退化时按 DPI 估算
+            let mut tray_left = rc.right - px(200);
             let notify = find_descendant(hwnd, "TrayNotifyWnd");
             let mut found_notify = false;
             if !notify.is_invalid() {
@@ -459,7 +660,7 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                     found_notify = true;
                 }
             }
-            if !found_notify && name.starts_with("Shell_SecondaryTrayWnd") {
+            if !found_notify && secondary {
                 // 副屏时钟是 XAML 绘制（无 HWND），用 UIA 实测其占位宽度，结果缓存
                 let cached = *CLOCK_W.lock().unwrap();
                 match cached {
@@ -471,9 +672,8 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                                 tray_left = rc.right - w;
                             }
                             None => {
-                                // UIA 不可用时按 DPI 估算
-                                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                                tray_left = rc.right - (110 * dpi / 96);
+                                // UIA 不可用时按 DPI 估算（宽日期格式留足余量）
+                                tray_left = rc.right - px(140);
                             }
                         }
                     }
@@ -512,7 +712,7 @@ unsafe extern "system" fn tray_cb(hwnd: HWND, data: LPARAM) -> BOOL {
                 // 存在重入超时风险，会导致测量整体失败）
                 (None, None) => None,
             };
-            *found = Some((rc, tray_left, ib, hwnd));
+            *found = Some((rc, tray_left, ib, hwnd, secondary));
         }
         true.into()
     }
@@ -536,7 +736,7 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
         mons.iter().find(|m| m.primary).unwrap_or(&mons[0])
     };
 
-    let Some((tb, tray_left, ib, tb_hwnd)) = find_taskbar(&mon.rect) else {
+    let Some((tb, tray_left, ib, tb_hwnd, secondary)) = find_taskbar(&mon.rect) else {
         return Geometry::default();
     };
 
@@ -547,36 +747,112 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
         return Geometry::default();
     }
 
+    // 竖向任务栏（Win10 可把任务栏放在屏幕左/右）：横向歌词条无法贴上去，
+    // 直接隐藏而不是画出一条竖着的窄条
+    if tb.bottom - tb.top > (tb.right - tb.left) * 2 {
+        dbg_log("vertical taskbar -> unsupported");
+        return Geometry::default();
+    }
+
+    // 间距 / 边距按任务栏所在屏幕的 DPI 换算，125% / 150% / 200% 下保持一致观感
+    let dpi = GetDpiForWindow(tb_hwnd).max(96) as i32;
+    let px = |v: i32| (v * dpi + 48) / 96;
+    let gap = (CLUSTER_GAP_LOGICAL * dpi / 96).max(6);
+    let inset = px(EDGE_GAP_LOGICAL);
+
     // 图标块边界：HWND 实测与 UIA 实测取并集。
     // Win11 24H2+ 残留可见的 legacy ReBarWindow32/MSTaskSwWClass，其 rect 只
     // 覆盖图标块的一部分（不完整但合法），单信任 HWND 会把歌词条左缘推到图标
     // 中间；Win10/替换壳下两者一致或 HWND 更准。并集只会更保守（避开更多图标），
-    // 两者都拿不到才退回"中心±150"旧估算。
-    let center = (mon.rect.left + mon.rect.right) / 2;
+    // 两者都拿不到时：副屏任务栏（只有时钟）按整条可用；主屏退回中心±150 估算。
+    let center = (tb.left + tb.right) / 2;
     let ib_hwnd = ib.filter(|(l, r)| r > l);
-    let ib_uia = uia_icon_block(tb_hwnd, &tb, tray_left);
-    let (icon_left, icon_right) = match (ib_hwnd, ib_uia) {
-        (Some(a), Some(b)) => (a.0.min(b.0), a.1.max(b.1)),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
+    let ib_uia = uia_icon_block(tb_hwnd, &tb, tray_left, gap, center);
+    let (icon_left, icon_right, left_obstacle, right_obstacle, no_block) = match (ib_hwnd, ib_uia) {
+        (Some(a), Some(b)) => (
+            a.0.min(b.left),
+            a.1.max(b.right),
+            b.left_obstacle,
+            b.right_obstacle,
+            false,
+        ),
+        (Some(a), None) => (a.0, a.1, i32::MIN, i32::MAX, false),
+        (None, Some(b)) => (b.left, b.right, b.left_obstacle, b.right_obstacle, false),
+        (None, None) if secondary => {
+            dbg_log("icon none on secondary taskbar -> full width");
+            (tb.left, tb.right, i32::MIN, i32::MAX, true)
+        }
         (None, None) => {
             dbg_log("icon guess center+-150");
-            (center - 150, center + 150)
+            (center - px(150), center + px(150), i32::MIN, i32::MAX, false)
         }
     };
 
-    let (region_left, region_right) = if state.cfg.side == "left" {
-        (tb.left + 8, icon_left - 8)
+    // 托盘左缘兜底：测量失败时使用「右端 - 200 DIP」，避免 region 落在屏幕外
+    let tray_left = if tray_left > tb.left + 40 {
+        tray_left
     } else {
-        (icon_right + 8, tray_left - 8)
+        tb.right - px(200)
+    };
+
+    let left_free = tb.left + inset;
+    let right_free = (tray_left - inset).min(tb.right - inset);
+    let min_w = px(40);
+
+    let region_for = |side_left: bool| -> (i32, i32) {
+        if no_block {
+            // 无图标块的副屏任务栏：整条空白区都能用，左右设置不再有区别
+            (left_free, right_free)
+        } else if side_left {
+            // 左侧：从图标块左缘到它左边的空白区。若任务栏最左端有小组件/天气等
+            // 独立按钮簇（Win11 天气、Win10 新闻和兴趣），起点退到该簇右边。
+            let mut l = left_free;
+            if left_obstacle > tb.left {
+                l = l.max(left_obstacle + px(10));
+            }
+            (l, icon_left - inset)
+        } else {
+            // 右侧：到托盘前的空白区；若图标块右侧还有独立按钮簇
+            // （Win10 的「新闻和兴趣」在最右端），也在它之前结束
+            let mut r = right_free;
+            if right_obstacle < tb.right {
+                r = r.min(right_obstacle - inset);
+            }
+            (icon_right + inset, r)
+        }
+    };
+
+    let (mut region_left, mut region_right) = region_for(state.cfg.side == "left");
+    // 任务栏左对齐（Win10 / Win11 设置里选「左」）时，图标块左侧没有空间，
+    // 「左侧」配置会无效。此时退到另一侧可用空白区，避免直接不显示。
+    if region_right - region_left <= min_w {
+        let (al, ar) = region_for(state.cfg.side != "left");
+        if ar - al > min_w {
+            dbg_log(&format!(
+                "side fallback {:?}: {}..{} -> {}..{}",
+                state.cfg.side, region_left, region_right, al, ar
+            ));
+            region_left = al;
+            region_right = ar;
+        }
+    }
+
+    let valid = region_right - region_left > min_w;
+    let light = if valid {
+        taskbar_is_light(tb_hwnd, &tb, region_left, region_right).unwrap_or_else(cached_light)
+    } else {
+        cached_light()
     };
 
     Geometry {
-        valid: region_right - region_left > 40,
+        valid,
         region_left,
         region_right,
+        // 任务栏在顶部时同样适用（top = 任务栏上沿，高度取任务栏自身高度）
         top: tb.top,
         height: (tb.bottom - tb.top).min(mon.rect.bottom - tb.top),
+        light,
+        dpi,
     }
 }
 
@@ -591,6 +867,10 @@ unsafe fn apply_config(st: &mut State, v: &Value) {
         translation: json_str(v, "translation"),
         font_size: json_str(v, "fontSize"),
         empty: json_str(v, "empty"),
+        font_family: json_str(v, "fontFamily"),
+        font_custom: json_str(v, "fontCustom"),
+        color_mode: json_str(v, "colorMode"),
+        color_value: json_str(v, "colorValue"),
     };
 }
 
@@ -684,10 +964,13 @@ unsafe fn baseline_offset(dc: HDC, adv: i32, asc: i32, desc: i32) -> i32 {
     ((adv as f64 / 2.0 + ink_c).round() as i32).clamp(0, adv)
 }
 
-unsafe fn ensure_draw(st: &State, w: i32, h: i32) {
-    let fam = font_family(st);
+unsafe fn ensure_draw(st: &State, w: i32, h: i32, dpi: i32) {
+    let fam = pick_font_family(st);
+    let dpi = dpi.max(96);
+    let px = |v: i32| (v * dpi + 48) / 96;
+    let size_main = scaled_main_size(st, dpi);
     let need_font = match &DRAW {
-        Some(d) => d.width != w || d.height != h || d.size_main != main_size(st) || d.family != fam,
+        Some(d) => d.width != w || d.height != h || d.size_main != size_main || d.family != fam,
         None => true,
     };
     if !need_font {
@@ -700,9 +983,8 @@ unsafe fn ensure_draw(st: &State, w: i32, h: i32) {
         let _ = DeleteObject(old.font_sub);
         let _ = DeleteDC(old.mem_dc);
     }
-    let size_main = main_size(st);
     // 副行与主行固定字号差，随主行一起缩放
-    let size_sub = (size_main - 2).max(10);
+    let size_sub = (size_main - px(2)).max(px(10));
     let screen_dc = GetDC(HWND::default());
     let mem_dc = CreateCompatibleDC(screen_dc);
     let _ = ReleaseDC(HWND::default(), screen_dc);
@@ -762,7 +1044,20 @@ unsafe fn ensure_draw(st: &State, w: i32, h: i32) {
     }
 }
 
-fn font_family(_st: &State) -> String {
+fn pick_font_family(st: &State) -> String {
+    // 自定义优先：允许填任意已安装字体名
+    let custom = st.cfg.font_custom.trim();
+    if !custom.is_empty() {
+        return custom.to_string();
+    }
+    let sel = st.cfg.font_family.trim();
+    if !sel.is_empty() && sel != "custom" {
+        return sel.to_string();
+    }
+    system_font_family()
+}
+
+fn system_font_family() -> String {
     // 跟随系统：读菜单字体 lfMenuFont（任务栏/菜单/标题栏用的系统 UI 字体）
     unsafe {
         let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
@@ -782,7 +1077,57 @@ fn font_family(_st: &State) -> String {
             }
         }
     }
-    "Microsoft YaHei UI".to_string()
+    "Segoe UI".to_string()
+}
+
+/// 解析 #RGB / #RRGGBB（也接受不带头部的纯十六进制）
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let t = s.trim().trim_start_matches('#').trim();
+    if t.len() == 3 {
+        let mut v = [0u8; 3];
+        for (i, c) in t.chars().enumerate() {
+            let d = c.to_digit(16)? as u8;
+            v[i] = d * 17;
+        }
+        return Some((v[0], v[1], v[2]));
+    }
+    if t.len() != 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(t, 16).ok()?;
+    Some((
+        ((n >> 16) & 0xFF) as u8,
+        ((n >> 8) & 0xFF) as u8,
+        (n & 0xFF) as u8,
+    ))
+}
+
+/// 计算歌词颜色：自定义十六进制 > 预设 > 自动（浅色栏近黑、深色栏白）
+fn text_color(st: &State, light: bool) -> (u8, u8, u8) {
+    if let Some(c) = parse_hex_color(&st.cfg.color_value) {
+        return c;
+    }
+    match st.cfg.color_mode.trim() {
+        "white" | "白" => (255, 255, 255),
+        "black" | "黑" => (28, 28, 28),
+        "" | "auto" => {
+            if light {
+                (28, 28, 28)
+            } else {
+                (255, 255, 255)
+            }
+        }
+        other => match parse_hex_color(other) {
+            Some(c) => c,
+            None => {
+                if light {
+                    (28, 28, 28)
+                } else {
+                    (255, 255, 255)
+                }
+            }
+        },
+    }
 }
 
 fn main_size(st: &State) -> i32 {
@@ -792,6 +1137,12 @@ fn main_size(st: &State) -> i32 {
         .parse::<i32>()
         .unwrap_or(20)
         .clamp(10, 40)
+}
+
+/// 设置里的字号是逻辑像素（96 DPI 下的视觉大小），按屏幕 DPI 换算成物理像素
+fn scaled_main_size(st: &State, dpi: i32) -> i32 {
+    let d = dpi.max(96) as f64 / 96.0;
+    ((main_size(st) as f64) * d).round() as i32
 }
 
 unsafe fn make_font(height: i32, family: &str, weight: i32) -> HFONT {
@@ -848,7 +1199,7 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
     let w = (geo.region_right - geo.region_left).max(1);
     let h = geo.height.max(1);
 
-    ensure_draw(st, w, h);
+    ensure_draw(st, w, h, geo.dpi);
     let dc = DRAW.as_ref().unwrap().mem_dc;
     let bits = DRAW.as_ref().unwrap().bits;
     if bits.is_null() {
@@ -942,7 +1293,16 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
     let align_flag = match st.cfg.text_align.as_str() {
         "center" => DT_CENTER_,
         "right" => DT_RIGHT_,
-        _ => DT_LEFT_,
+        "left" => DT_LEFT_,
+        // 自动：内容贴向图标块一侧——右侧区域贴左缘（紧接应用图标），
+        // 左侧区域贴右缘（紧接 Windows 徽标），与右侧布局对称。
+        _ => {
+            if st.cfg.side == "left" {
+                DT_RIGHT_
+            } else {
+                DT_LEFT_
+            }
+        }
     };
 
     // 整块垂直居中；基线精确定位：DrawText 的 DT_TOP 使基线落在 rect.top + ascent，
@@ -970,8 +1330,13 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
 
     // 水平渐隐：按内容对齐淡出对侧边缘（右对齐淡左缘，其余淡右缘）
     let fade_h = 14i32.min(w / 4).max(1);
-    let fade_l = st.cfg.text_align == "right";
+    let fade_l = align_flag == DT_RIGHT_;
     let fade_r = !fade_l;
+    // 颜色：自定义/预设优先，否则按任务栏明暗自动反色
+    let (cr, cg, cb) = text_color(st, geo.light);
+    let cr = cr as u32;
+    let cg = cg as u32;
+    let cb = cb as u32;
     let px = std::slice::from_raw_parts_mut(bits as *mut u32, n);
     for y in 0..h {
         for x in 0..w {
@@ -991,10 +1356,12 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
                 f *= (w - x) as f64 / fade_h as f64;
             }
             a *= f;
-            px[(y * w + x) as usize] = ((a as u32) << 24)
-                | (((r * f) as u32) << 16)
-                | (((g * f) as u32) << 8)
-                | (b * f) as u32;
+            let ai = a.clamp(0.0, 255.0) as u32;
+            // 预乘 alpha：像素 = (A, R×A/255, G×A/255, B×A/255)
+            let pr = ai * cr / 255;
+            let pg = ai * cg / 255;
+            let pb = ai * cb / 255;
+            px[(y * w + x) as usize] = (ai << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
 

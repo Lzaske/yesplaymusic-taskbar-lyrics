@@ -1,7 +1,7 @@
-{
+﻿{
   "id": "taskbar-lyrics",
   "name": "任务栏歌词",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "任务栏歌词：随 YesPlayMusic 自动启停，把播放页歌词以列滚动方式贴到任务栏覆盖条，当前行居中高亮，支持翻译行与单/双行模式。",
   "author": "Taskbar Lyrics",
   "repository": "https://github.com/Lzaske/yesplaymusic-taskbar-lyrics",
@@ -135,6 +135,51 @@
       "type": "text",
       "default": "",
       "help": "十六进制颜色，如 #FFD24D 或 #fff；填写后覆盖上方「歌词颜色」，留空则不生效"
+    },
+    {
+      "key": "fontWeight",
+      "label": "字重",
+      "type": "select",
+      "default": "",
+      "help": "字体粗细。半透明 / 彩色任务栏上，粗一点更清楚",
+      "options": [
+        { "value": "", "label": "常规" },
+        { "value": "light", "label": "细体" },
+        { "value": "semibold", "label": "半粗" },
+        { "value": "bold", "label": "粗体" }
+      ]
+    },
+    {
+      "key": "outline",
+      "label": "文字描边",
+      "type": "select",
+      "default": "",
+      "help": "在文字外圈加 1px 反色描边，任务栏背景花哨时更易读。「自动」在文字与背景对比度不足时才启用",
+      "options": [
+        { "value": "", "label": "自动" },
+        { "value": "on", "label": "开" },
+        { "value": "off", "label": "关" }
+      ]
+    },
+    {
+      "key": "overflow",
+      "label": "长句处理",
+      "type": "select",
+      "default": "",
+      "help": "单行歌词超出可用宽度时的处理方式",
+      "options": [
+        { "value": "", "label": "自动（缩小到 70%，仍超长则截断）" },
+        { "value": "shrink", "label": "缩小（最小到 50%）" },
+        { "value": "scroll", "label": "横向滚动" },
+        { "value": "clip", "label": "截断" }
+      ]
+    },
+    {
+      "key": "scrollSpeed",
+      "label": "滚动速度",
+      "type": "text",
+      "default": "",
+      "help": "仅「横向滚动」时有效，单位像素/秒，默认 40，可填 10–400"
     },
     {
       "key": "empty",

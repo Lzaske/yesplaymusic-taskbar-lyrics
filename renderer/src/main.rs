@@ -23,7 +23,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
+    CreateMutexW, GetCurrentThreadId, OpenMutexW, OpenProcess, WaitForSingleObject, INFINITE,
+    PROCESS_ACCESS_RIGHTS, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
@@ -81,6 +82,10 @@ struct Config {
     font_custom: String, // 非空时覆盖 font_family（允许填系统里任意字体名）
     color_mode: String,  // "" = 自动，其余为命名色或 #RRGGBB
     color_value: String, // 非空且合法时覆盖 color_mode
+    font_weight: String, // "" = 自动(400)，light/regular/semibold/bold
+    outline: String,     // "" = 自动（对比度不足时加描边），on / off
+    overflow: String,    // "" = 自动(缩放)，clip / shrink / scroll
+    scroll_speed: String,// 滚动速度（逻辑像素/秒），"" = 40
 }
 
 #[derive(Clone)]
@@ -111,6 +116,9 @@ static mut STATE: Option<State> = None;
 static mut GEO: Option<Geometry> = None;
 static mut DRAW: Option<DrawCtx> = None;
 
+// 长句缩放的诊断输出（仅在 overflow / 宽度 / 字号变化时记录一次，避免刷屏）
+static LAST_FIT: std::sync::Mutex<Option<(String, i32, i32)>> = std::sync::Mutex::new(None);
+
 #[derive(Clone, Copy, Default)]
 #[derive(Debug)]
 struct Geometry {
@@ -122,6 +130,8 @@ struct Geometry {
     height: i32,
     // 任务栏背景是否浅色（决定用近黑字还是白字）
     light: bool,
+    // 任务栏背景平均亮度（0-255，sRGB 编码），用于对比度判断
+    lum: f64,
     // 任务栏所在屏幕的 DPI（96 = 100%），用于字号与间距换算
     dpi: i32,
 }
@@ -135,13 +145,8 @@ struct IconBlock {
     right_obstacle: i32, // 块右侧独立簇的左缘（i32::MAX = 无）
 }
 
-struct DrawCtx {
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old_bm: HGDIOBJ,
-    bits: *mut u32,
-    width: i32,
-    height: i32,
+// 一组同字重、同缩放的字体及其度量
+struct FontSet {
     font_main: HFONT,
     font_sub: HFONT,
     size_main: i32,
@@ -154,7 +159,39 @@ struct DrawCtx {
     // 基线在行步进内的偏移（含光学补偿，墨迹中心对齐行步进中心）
     base_main: i32,
     base_sub: i32,
+}
+
+// 一张 32bpp 掩膜（文字或描边），像素值即灰度覆盖度
+struct Mask {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_bm: HGDIOBJ,
+    bits: *mut u32,
+}
+
+impl Mask {
+    unsafe fn drop_all(&self) {
+        let _ = SelectObject(self.dc, self.old_bm);
+        let _ = DeleteObject(self.bitmap);
+        let _ = DeleteDC(self.dc);
+    }
+}
+
+struct DrawCtx {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bm: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
     family: String,
+    // 实际使用的字重（400 / 600 等），变化时重建字体
+    weight: i32,
+    base: FontSet,
+    // 长句缩放的字体缓存（key = 缩放后的主行字号）
+    scaled: Option<(i32, FontSet)>,
+    // 描边掩膜（不需要描边时为 None）
+    halo: Option<Mask>,
 }
 
 // ---------------- 工具 ----------------
@@ -471,14 +508,16 @@ unsafe fn uia_icon_block(
 
 // 任务栏背景亮度：Win11 浅色任务栏是浅灰/浅蓝，纯白歌词几乎看不见。
 // 用 PrintWindow 抓任务栏窗口自身（不含本覆盖窗）在歌词区域的平均亮度，
-// 决定用白字还是近黑字。2 秒缓存，失败时沿用上次结果（默认按深色处理）。
-static TASK_LIGHT: std::sync::Mutex<Option<(bool, f64, i32, i32)>> = std::sync::Mutex::new(None);
+// 决定用白字还是近黑字，并为「对比度不足时加描边」提供依据。2 秒缓存。
+// 元组：(是否浅色, 平均亮度 0-255, 时间戳, 区域左, 区域右)
+static TASK_LIGHT: std::sync::Mutex<Option<(bool, f64, f64, i32, i32)>> =
+    std::sync::Mutex::new(None);
 
 // 系统主题兜底：PrintWindow 在替换壳 / 某些合成器配置上可能失败，
 // 此时读注册表 SystemUsesLightTheme（Win10/11 通用，1 = 浅色任务栏）
-static THEME_LIGHT: std::sync::Mutex<Option<(bool, f64)>> = std::sync::Mutex::new(None);
+static THEME_LIGHT: std::sync::Mutex<Option<(bool, f64, f64)>> = std::sync::Mutex::new(None);
 
-fn system_taskbar_light() -> Option<bool> {
+fn system_taskbar_light() -> Option<(bool, f64)> {
     unsafe {
         let mut data: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
@@ -492,28 +531,30 @@ fn system_taskbar_light() -> Option<bool> {
             Some(&mut size),
         );
         if st.0 == 0 {
-            Some(data != 0)
+            // 主题只能给出明暗，不能给出真实亮度：给一个典型值估计
+            Some(if data != 0 { (true, 235.0) } else { (false, 32.0) })
         } else {
             None
         }
     }
 }
 
-fn cached_light() -> bool {
+/// 返回 (是否浅色, 背景平均亮度)，用于决定文字颜色与是否需要描边
+fn cached_light() -> (bool, f64) {
     // 最近一次实测优先（任务栏可能被壁纸染色，比主题值更准）
-    if let Some((l, _, _, _)) = *TASK_LIGHT.lock().unwrap() {
-        return l;
+    if let Some((l, lum, _, _, _)) = *TASK_LIGHT.lock().unwrap() {
+        return (l, lum);
     }
     let now = now_ms();
     let mut t = THEME_LIGHT.lock().unwrap();
-    if let Some((l, ts)) = *t {
+    if let Some((l, lum, ts)) = *t {
         if now - ts < 5000.0 {
-            return l;
+            return (l, lum);
         }
     }
-    let l = system_taskbar_light().unwrap_or(false);
-    *t = Some((l, now));
-    l
+    let v = system_taskbar_light().unwrap_or((false, 32.0));
+    *t = Some((v.0, v.1, now));
+    v
 }
 
 unsafe fn taskbar_is_light(
@@ -521,12 +562,12 @@ unsafe fn taskbar_is_light(
     tb_rect: &RECT,
     region_left: i32,
     region_right: i32,
-) -> Option<bool> {
+) -> Option<(bool, f64)> {
     unsafe {
         let now = now_ms();
-        if let Some((light, ts, l, r)) = *TASK_LIGHT.lock().unwrap() {
+        if let Some((light, lum, ts, l, r)) = *TASK_LIGHT.lock().unwrap() {
             if now - ts < 2000.0 && l == region_left && r == region_right {
-                return Some(light);
+                return Some((light, lum));
             }
         }
         let w = tb_rect.right - tb_rect.left;
@@ -574,9 +615,10 @@ unsafe fn taskbar_is_light(
         if cnt < 1.0 {
             return None;
         }
-        let light = sum / cnt > 140.0;
-        *TASK_LIGHT.lock().unwrap() = Some((light, now, region_left, region_right));
-        Some(light)
+        let lum = sum / cnt;
+        let light = lum > 140.0;
+        *TASK_LIGHT.lock().unwrap() = Some((light, lum, now, region_left, region_right));
+        Some((light, lum))
     }
 }
 
@@ -838,7 +880,7 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
     }
 
     let valid = region_right - region_left > min_w;
-    let light = if valid {
+    let (light, lum) = if valid {
         taskbar_is_light(tb_hwnd, &tb, region_left, region_right).unwrap_or_else(cached_light)
     } else {
         cached_light()
@@ -852,6 +894,7 @@ unsafe fn compute_geometry(state: &State) -> Geometry {
         top: tb.top,
         height: (tb.bottom - tb.top).min(mon.rect.bottom - tb.top),
         light,
+        lum,
         dpi,
     }
 }
@@ -871,6 +914,10 @@ unsafe fn apply_config(st: &mut State, v: &Value) {
         font_custom: json_str(v, "fontCustom"),
         color_mode: json_str(v, "colorMode"),
         color_value: json_str(v, "colorValue"),
+        font_weight: json_str(v, "fontWeight"),
+        outline: json_str(v, "outline"),
+        overflow: json_str(v, "overflow"),
+        scroll_speed: json_str(v, "scrollSpeed"),
     };
 }
 
@@ -964,31 +1011,18 @@ unsafe fn baseline_offset(dc: HDC, adv: i32, asc: i32, desc: i32) -> i32 {
     ((adv as f64 / 2.0 + ink_c).round() as i32).clamp(0, adv)
 }
 
-unsafe fn ensure_draw(st: &State, w: i32, h: i32, dpi: i32) {
-    let fam = pick_font_family(st);
-    let dpi = dpi.max(96);
-    let px = |v: i32| (v * dpi + 48) / 96;
-    let size_main = scaled_main_size(st, dpi);
-    let need_font = match &DRAW {
-        Some(d) => d.width != w || d.height != h || d.size_main != size_main || d.family != fam,
-        None => true,
-    };
-    if !need_font {
-        return;
+/// 字重映射：设置值 -> LOGFONT 字重（0 = FW_DONTCARE，跟随字体家族默认）
+fn font_weight(st: &State) -> i32 {
+    match st.cfg.font_weight.trim() {
+        "light" => 300,
+        "semibold" => 600,
+        "bold" => 700,
+        "regular" => 400,
+        _ => 0,
     }
-    if let Some(old) = DRAW.take() {
-        let _ = SelectObject(old.mem_dc, old.old_bm);
-        let _ = DeleteObject(old.bitmap);
-        let _ = DeleteObject(old.font_main);
-        let _ = DeleteObject(old.font_sub);
-        let _ = DeleteDC(old.mem_dc);
-    }
-    // 副行与主行固定字号差，随主行一起缩放
-    let size_sub = (size_main - px(2)).max(px(10));
-    let screen_dc = GetDC(HWND::default());
-    let mem_dc = CreateCompatibleDC(screen_dc);
-    let _ = ReleaseDC(HWND::default(), screen_dc);
+}
 
+unsafe fn new_mask_bitmap(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u32) {
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = w;
@@ -997,51 +1031,82 @@ unsafe fn ensure_draw(st: &State, w: i32, h: i32, dpi: i32) {
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB.0;
     let mut bits: *mut c_void = std::ptr::null_mut();
-    let bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).unwrap_or(HBITMAP::default());
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
+        .unwrap_or(HBITMAP::default());
+    (bmp, bits as *mut u32)
+}
+
+unsafe fn ensure_draw(st: &State, w: i32, h: i32, dpi: i32, want_halo: bool) {
+    let fam = pick_font_family(st);
+    let weight = font_weight(st);
+    let dpi = dpi.max(96);
+    let size_main = scaled_main_size(st, dpi);
+    let need = match &DRAW {
+        Some(d) => {
+            d.width != w
+                || d.height != h
+                || d.base.size_main != size_main
+                || d.family != fam
+                || d.weight != weight
+                || d.halo.is_some() != want_halo
+        }
+        None => true,
+    };
+    if !need {
+        return;
+    }
+    if let Some(old) = DRAW.take() {
+        old.base.drop_all();
+        if let Some((_, s)) = old.scaled {
+            s.drop_all();
+        }
+        if let Some(m) = old.halo {
+            m.drop_all();
+        }
+        let _ = SelectObject(old.mem_dc, old.old_bm);
+        let _ = DeleteObject(old.bitmap);
+        let _ = DeleteDC(old.mem_dc);
+    }
+
+    // 副行与主行固定字号差，随主行一起缩放
+    let px = |v: i32| (v * dpi + 48) / 96;
+    let size_sub = (size_main - px(2)).max(px(10));
+
+    let screen_dc = GetDC(HWND::default());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+    let (bitmap, bits) = new_mask_bitmap(mem_dc, w, h);
     let old_bm = SelectObject(mem_dc, bitmap);
 
-    // 不声明字重（FW_DONTCARE）：由字体映射取家族默认字重（Regular 400）
-    let font_main = make_font(size_main, &fam, 0);
-    let font_sub = make_font(size_sub, &fam, 0);
+    let base = FontSet::new(mem_dc, &fam, weight, size_main, size_sub);
 
-    // 行步进按字号百分比定义（不再用 tmHeight，其受取整/hinting 影响会忽大忽小）
-    let adv_main = ((size_main as f64) * (1.0 + LINE_GAP_RATIO)).round() as i32;
-    let adv_sub = ((size_sub as f64) * (1.0 + LINE_GAP_RATIO)).round() as i32;
-
-    // 基线定位：ascent/descent 兜底 + GetGlyphOutlineW 墨迹探测做光学补偿
-    let mut tm: TEXTMETRICW = unsafe { std::mem::zeroed() };
-    unsafe {
-        let old = SelectObject(mem_dc, font_main);
-        let _ = GetTextMetricsW(mem_dc, &mut tm);
-        let asc_main = tm.tmAscent;
-        let base_main = baseline_offset(mem_dc, adv_main, asc_main, tm.tmDescent);
-        let old2 = SelectObject(mem_dc, font_sub);
-        let _ = GetTextMetricsW(mem_dc, &mut tm);
-        let asc_sub = tm.tmAscent;
-        let base_sub = baseline_offset(mem_dc, adv_sub, asc_sub, tm.tmDescent);
-        let _ = SelectObject(mem_dc, old);
-        let _ = SelectObject(mem_dc, old2);
+    let halo = if want_halo {
+        let dc = CreateCompatibleDC(mem_dc);
+        let (bmp, hbits) = new_mask_bitmap(dc, w, h);
+        let ob = SelectObject(dc, bmp);
+        Some(Mask {
+            dc,
+            bitmap: bmp,
+            old_bm: ob,
+            bits: hbits,
+        })
+    } else {
+        None
+    };
 
     DRAW = Some(DrawCtx {
         mem_dc,
         bitmap,
         old_bm,
-        bits: bits as *mut u32,
+        bits,
         width: w,
         height: h,
-        font_main,
-        font_sub,
-        size_main,
-        size_sub,
-        adv_main,
-        adv_sub,
-        asc_main,
-        asc_sub,
-        base_main,
-        base_sub,
         family: fam,
+        weight,
+        base,
+        scaled: None,
+        halo,
     });
-    }
 }
 
 fn pick_font_family(st: &State) -> String {
@@ -1165,6 +1230,77 @@ unsafe fn make_font(height: i32, family: &str, weight: i32) -> HFONT {
     )
 }
 
+impl FontSet {
+    unsafe fn new(dc: HDC, fam: &str, weight: i32, size_main: i32, size_sub: i32) -> FontSet {
+        let font_main = make_font(size_main, fam, weight);
+        let font_sub = make_font(size_sub, fam, weight);
+        // 行步进按字号百分比定义（不用 tmHeight，其受取整/hinting 影响会忽大忽小）
+        let adv_main = ((size_main as f64) * (1.0 + LINE_GAP_RATIO)).round() as i32;
+        let adv_sub = ((size_sub as f64) * (1.0 + LINE_GAP_RATIO)).round() as i32;
+        // 基线定位：ascent/descent 兜底 + GetGlyphOutlineW 墨迹探测做光学补偿
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        let old = SelectObject(dc, font_main);
+        let _ = GetTextMetricsW(dc, &mut tm);
+        let asc_main = tm.tmAscent;
+        let base_main = baseline_offset(dc, adv_main, asc_main, tm.tmDescent);
+        let old2 = SelectObject(dc, font_sub);
+        let _ = GetTextMetricsW(dc, &mut tm);
+        let asc_sub = tm.tmAscent;
+        let base_sub = baseline_offset(dc, adv_sub, asc_sub, tm.tmDescent);
+        let _ = SelectObject(dc, old);
+        let _ = SelectObject(dc, old2);
+        FontSet {
+            font_main,
+            font_sub,
+            size_main,
+            size_sub,
+            adv_main,
+            adv_sub,
+            asc_main,
+            asc_sub,
+            base_main,
+            base_sub,
+        }
+    }
+
+    unsafe fn drop_all(&self) {
+        let _ = DeleteObject(self.font_main);
+        let _ = DeleteObject(self.font_sub);
+    }
+}
+
+// 用指定字体测量文本宽度（用于长句缩放 / 滚动）
+unsafe fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let old = SelectObject(dc, font);
+    let mut sz = SIZE::default();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let _ = GetTextExtentPoint32W(dc, &units, &mut sz);
+    let _ = SelectObject(dc, old);
+    sz.cx
+}
+
+fn srgb_to_lin(v: f64) -> f64 {
+    let c = (v / 255.0).clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 对比度（近似：背景用平均灰度的相对亮度）
+fn contrast_ratio(l1: f64, l2: f64) -> f64 {
+    let (a, b) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (a + 0.05) / (b + 0.05)
+}
+
+fn text_lum(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
+}
+
 // 在 DIB 上画一行文本，intensity 0..1 控制亮度（=预乘 alpha 的白字）
 unsafe fn draw_text(dc: HDC, text: &str, rect: &RECT, font: HFONT, align: u32, intensity: f64) {
     if text.is_empty() || intensity <= 0.004 {
@@ -1188,6 +1324,30 @@ const DT_LEFT_: u32 = 0x00000000;
 const DT_CENTER_: u32 = 0x00000001;
 const DT_RIGHT_: u32 = 0x00000002;
 
+// 画一行文本（可选描边）：描边画在独立掩膜上，最后统一合成
+unsafe fn draw_line(
+    dc: HDC,
+    halo_dc: Option<HDC>,
+    text: &str,
+    rect: &RECT,
+    font: HFONT,
+    align: u32,
+    intensity: f64,
+    halo_d: i32,
+) {
+    draw_text(dc, text, rect, font, align, intensity);
+    if let Some(hd) = halo_dc {
+        for (dx, dy) in [(halo_d, 0), (-halo_d, 0), (0, halo_d), (0, -halo_d)] {
+            let mut r = *rect;
+            r.left += dx;
+            r.right += dx;
+            r.top += dy;
+            r.bottom += dy;
+            draw_text(hd, text, &r, font, align, 1.0);
+        }
+    }
+}
+
 unsafe fn render(hwnd: HWND, st: &mut State) {
     let geo = match GEO.as_ref() {
         Some(g) if g.valid => *g,
@@ -1198,15 +1358,8 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
     };
     let w = (geo.region_right - geo.region_left).max(1);
     let h = geo.height.max(1);
-
-    ensure_draw(st, w, h, geo.dpi);
-    let dc = DRAW.as_ref().unwrap().mem_dc;
-    let bits = DRAW.as_ref().unwrap().bits;
-    if bits.is_null() {
-        return;
-    }
-    let n = (w * h) as usize;
-    std::ptr::write_bytes(bits as *mut u8, 0, n * 4);
+    let dpi = geo.dpi.max(96);
+    let px = |v: i32| (v * dpi + 48) / 96;
 
     let pos = current_pos(st);
 
@@ -1225,70 +1378,108 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         return;
     }
+
+    // 颜色 / 描边策略先定，ensure_draw 需要知道是否创建描边掩膜
+    let (cr, cg, cb) = text_color(st, geo.light);
+    let want_halo = match st.cfg.outline.trim() {
+        "off" => false,
+        "on" => true,
+        // 自动：文字与任务栏背景对比度不足 4.5:1 时加描边兜底
+        _ => contrast_ratio(srgb_to_lin(text_lum(cr, cg, cb)), srgb_to_lin(geo.lum)) < 4.5,
+    };
+    ensure_draw(st, w, h, dpi, want_halo);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-    let adv_main = DRAW.as_ref().unwrap().adv_main;
-    let adv_sub = DRAW.as_ref().unwrap().adv_sub;
-    let asc_main = DRAW.as_ref().unwrap().asc_main;
-    let asc_sub = DRAW.as_ref().unwrap().asc_sub;
-    let base_main = DRAW.as_ref().unwrap().base_main;
-    let base_sub = DRAW.as_ref().unwrap().base_sub;
-    let f_main = DRAW.as_ref().unwrap().font_main;
-    let f_sub = DRAW.as_ref().unwrap().font_sub;
+    let n = (w * h) as usize;
+    {
+        let d = DRAW.as_mut().unwrap();
+        std::ptr::write_bytes(d.bits as *mut u8, 0, n * 4);
+        if let Some(m) = d.halo.as_ref() {
+            std::ptr::write_bytes(m.bits as *mut u8, 0, n * 4);
+        }
+    }
+
+    // 内容：双行 = 当前行 +（翻译或下一句）；单行/标题 = 仅当前行
     let dual = st.cfg.mode != "single";
     let show_tr = dual && st.cfg.translation != "off";
-
-    // 无动画：双行 = 当前行 + 紧随行（翻译或下一行）；单行/标题 = 仅当前行
-    struct Slot {
-        text: String,
-        font: HFONT,
-        adv: i32,
-        base: i32,
-        asc: i32,
-        active: bool,
-    }
-    let mut slots: Vec<Slot> = Vec::new();
+    let mut texts: Vec<(String, bool)> = Vec::new();
     if show_title {
-        slots.push(Slot {
-            text: st.track.title.clone(),
-            font: f_main,
-            adv: adv_main,
-            base: base_main,
-            asc: asc_main,
-            active: true,
-        });
+        texts.push((st.track.title.clone(), true));
     } else {
         let cur = &st.lines[act];
-        slots.push(Slot {
-            text: cur.text.clone(),
-            font: f_main,
-            adv: adv_main,
-            base: base_main,
-            asc: asc_main,
-            active: true,
-        });
+        texts.push((cur.text.clone(), true));
         if dual {
             if show_tr && !cur.translation.is_empty() {
-                slots.push(Slot {
-                    text: cur.translation.clone(),
-                    font: f_sub,
-                    adv: adv_sub,
-                    base: base_sub,
-                    asc: asc_sub,
-                    active: false,
-                });
+                texts.push((cur.translation.clone(), false));
             } else if act + 1 < st.lines.len() {
-                slots.push(Slot {
-                    text: st.lines[act + 1].text.clone(),
-                    font: f_sub,
-                    adv: adv_sub,
-                    base: base_sub,
-                    asc: asc_sub,
-                    active: false,
-                });
+                texts.push((st.lines[act + 1].text.clone(), false));
             }
         }
     }
+
+    let dc = DRAW.as_ref().unwrap().mem_dc;
+
+    // 长句处理：自动/缩小按比例缩小字号；滚动保持原字号
+    let overflow = st.cfg.overflow.trim();
+    let (min_scale, scroll) = match overflow {
+        "clip" => (1.0, false),
+        "scroll" => (1.0, true),
+        "shrink" => (0.5, false),
+        _ => (0.7, false),
+    };
+    let mut scale = 1.0f64;
+    if !scroll {
+        let d = DRAW.as_ref().unwrap();
+        for (i, (t, _)) in texts.iter().enumerate() {
+            let f = if i == 0 { d.base.font_main } else { d.base.font_sub };
+            let tw = text_width(dc, f, t);
+            if tw > w && tw > 0 {
+                scale = scale.min(w as f64 / tw as f64);
+            }
+        }
+        scale = (scale.max(min_scale) * 50.0).round() / 50.0;
+    }
+
+    let base_main = DRAW.as_ref().unwrap().base.size_main;
+    let target = ((base_main as f64) * scale).round().max(px(8) as f64) as i32;
+    if target < base_main {
+        let need = match DRAW.as_ref().unwrap().scaled.as_ref() {
+            Some((k, _)) => *k != target,
+            None => true,
+        };
+        if need {
+            let (fam, wt, mdc) = {
+                let d = DRAW.as_ref().unwrap();
+                (d.family.clone(), d.weight, d.mem_dc)
+            };
+            let size_sub = (target - px(2)).max(px(9));
+            let d = DRAW.as_mut().unwrap();
+            if let Some((_, old)) = d.scaled.take() {
+                old.drop_all();
+            }
+            d.scaled = Some((target, FontSet::new(mdc, &fam, wt, target, size_sub)));
+        }
+    }
+    let use_scaled = target < base_main;
+    {
+        let key = (overflow.to_string(), w, target);
+        let mut l = LAST_FIT.lock().unwrap();
+        if l.as_ref() != Some(&key) {
+            dbg_log(&format!(
+                "fit overflow={:?} w={} base={} target={} scale={:.3}",
+                overflow, w, base_main, target, scale
+            ));
+            *l = Some(key);
+        }
+    }
+    let fs: &FontSet = {
+        let d = DRAW.as_ref().unwrap();
+        if use_scaled {
+            &d.scaled.as_ref().unwrap().1
+        } else {
+            &d.base
+        }
+    };
 
     let align_flag = match st.cfg.text_align.as_str() {
         "center" => DT_CENTER_,
@@ -1304,64 +1495,133 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
             }
         }
     };
+    let align_flag = if scroll { DT_LEFT_ } else { align_flag };
 
     // 整块垂直居中；基线精确定位：DrawText 的 DT_TOP 使基线落在 rect.top + ascent，
     // 故 rect 顶 = 基线 - ascent，行内高度给足一个行步进避免裁切
-    let block: i32 = slots.iter().map(|s| s.adv).sum();
+    let block: i32 = texts
+        .iter()
+        .enumerate()
+        .map(|(i, _)| if i == 0 { fs.adv_main } else { fs.adv_sub })
+        .sum();
     let mut y = ((h - block) / 2).max(0);
-    for s in &slots {
-        let text_top = y + s.base - s.asc;
-        let rect = RECT {
-            left: 0,
-            right: w,
-            top: text_top,
-            bottom: text_top + s.adv,
+
+    let halo_dc = DRAW.as_ref().unwrap().halo.as_ref().map(|m| m.dc);
+    let halo_d = (fs.size_main / 14).max(1);
+    let speed = st
+        .cfg
+        .scroll_speed
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(40.0)
+        .clamp(10.0, 400.0)
+        * (dpi as f64 / 96.0);
+
+    for (i, (t, active)) in texts.iter().enumerate() {
+        let (font, adv, asc, base) = if i == 0 {
+            (fs.font_main, fs.adv_main, fs.asc_main, fs.base_main)
+        } else {
+            (fs.font_sub, fs.adv_sub, fs.asc_sub, fs.base_sub)
         };
-        draw_text(
-            dc,
-            &s.text,
-            &rect,
-            s.font,
-            align_flag,
-            if s.active { 1.0 } else { 0.7 },
-        );
-        y += s.adv;
+        let top = y + base - asc;
+        let intensity = if *active { 1.0 } else { 0.7 };
+        let tw = text_width(dc, font, t);
+        if scroll && tw > w {
+            // 横向滚动：每 period 重复一次，速度按 DIP/s 换算
+            let gap = px(30);
+            let period = (tw + gap) as f64;
+            if period > 1.0 {
+                let off = ((now_ms() / 1000.0) * speed) % period;
+                let mut x = -(off as i32);
+                while x < w {
+                    let rect = RECT {
+                        left: x,
+                        right: x + tw,
+                        top,
+                        bottom: top + adv,
+                    };
+                    draw_line(dc, halo_dc, t, &rect, font, DT_LEFT_, intensity, halo_d);
+                    x += period as i32;
+                }
+            }
+        } else {
+            let rect = RECT {
+                left: 0,
+                right: w,
+                top,
+                bottom: top + adv,
+            };
+            draw_line(dc, halo_dc, t, &rect, font, align_flag, intensity, halo_d);
+        }
+        y += adv;
     }
 
-    // 水平渐隐：按内容对齐淡出对侧边缘（右对齐淡左缘，其余淡右缘）
-    let fade_h = 14i32.min(w / 4).max(1);
-    let fade_l = align_flag == DT_RIGHT_;
-    let fade_r = !fade_l;
-    // 颜色：自定义/预设优先，否则按任务栏明暗自动反色
-    let (cr, cg, cb) = text_color(st, geo.light);
-    let cr = cr as u32;
-    let cg = cg as u32;
-    let cb = cb as u32;
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, n);
-    for y in 0..h {
-        for x in 0..w {
-            let c = px[(y * w + x) as usize];
-            let r = (c & 0xFF) as f64;
-            let g = ((c >> 8) & 0xFF) as f64;
-            let b = ((c >> 16) & 0xFF) as f64;
-            let mut a = r.max(g).max(b);
-            if a == 0.0 {
-                continue;
+    // 合成：描边垫在文字下方，再按预乘 alpha 写回
+    // 文字亮 -> 黑描边；文字暗 -> 白描边
+    let halo_rgb = if text_lum(cr, cg, cb) > 140.0 {
+        (0f64, 0f64, 0f64)
+    } else {
+        (255f64, 255f64, 255f64)
+    };
+    let fade_h = px(14).min(w / 4).max(1);
+    let fade_l = if scroll {
+        true
+    } else {
+        align_flag == DT_RIGHT_
+    };
+    let fade_r = if scroll { true } else { !fade_l };
+    let crf = cr as f64;
+    let cgf = cg as f64;
+    let cbf = cb as f64;
+    {
+        let d = DRAW.as_ref().unwrap();
+        let main_px = std::slice::from_raw_parts(d.bits as *const u32, n);
+        let halo_px = d
+            .halo
+            .as_ref()
+            .map(|m| std::slice::from_raw_parts(m.bits as *const u32, n));
+        let px_out = std::slice::from_raw_parts_mut(d.bits as *mut u32, n);
+        for yy in 0..h {
+            for xx in 0..w {
+                let idx = (yy * w + xx) as usize;
+                let c = main_px[idx];
+                let at = (c & 0xFF).max((c >> 8) & 0xFF).max((c >> 16) & 0xFF) as f64 / 255.0;
+                let ah = match &halo_px {
+                    Some(hp) => {
+                        let hc = hp[idx];
+                        let v = (hc & 0xFF).max((hc >> 8) & 0xFF).max((hc >> 16) & 0xFF) as f64
+                            / 255.0;
+                        v * 0.85
+                    }
+                    None => 0.0,
+                };
+                if at <= 0.002 && ah <= 0.002 {
+                    continue;
+                }
+                let a = at + ah * (1.0 - at);
+                let mut pr = at * crf + ah * halo_rgb.0 * (1.0 - at);
+                let mut pg = at * cgf + ah * halo_rgb.1 * (1.0 - at);
+                let mut pb = at * cbf + ah * halo_rgb.2 * (1.0 - at);
+                let mut af = a;
+                let mut f = 1.0f64;
+                if fade_l && xx < fade_h {
+                    f *= xx as f64 / fade_h as f64;
+                }
+                if fade_r && xx > w - fade_h {
+                    f *= (w - xx) as f64 / fade_h as f64;
+                }
+                if f < 1.0 {
+                    af *= f;
+                    pr *= f;
+                    pg *= f;
+                    pb *= f;
+                }
+                let ai = (af * 255.0).round().clamp(0.0, 255.0) as u32;
+                let pri = pr.round().clamp(0.0, 255.0) as u32;
+                let pgi = pg.round().clamp(0.0, 255.0) as u32;
+                let pbi = pb.round().clamp(0.0, 255.0) as u32;
+                px_out[idx] = (ai << 24) | (pri << 16) | (pgi << 8) | pbi;
             }
-            let mut f = 1.0;
-            if fade_l && x < fade_h {
-                f *= x as f64 / fade_h as f64;
-            }
-            if fade_r && x > w - fade_h {
-                f *= (w - x) as f64 / fade_h as f64;
-            }
-            a *= f;
-            let ai = a.clamp(0.0, 255.0) as u32;
-            // 预乘 alpha：像素 = (A, R×A/255, G×A/255, B×A/255)
-            let pr = ai * cr / 255;
-            let pg = ai * cg / 255;
-            let pb = ai * cb / 255;
-            px[(y * w + x) as usize] = (ai << 24) | (pr << 16) | (pg << 8) | pb;
         }
     }
 
@@ -1393,13 +1653,25 @@ unsafe fn render(hwnd: HWND, st: &mut State) {
 
 // ---------------- 本地 HTTP（YPM 3.1.1 的 ipc.write 有 isolate 传参 bug，走回环 fetch） ----------------
 
-const HTTP_PORT: u16 = 47823;
+// 首选端口固定，便于排查；被其他程序 / 残留实例占用时退到系统分配端口，
+// 实际端口通过 stdout 的 `PORT n` 行告知插件。
+const HTTP_PORT_PREFERRED: u16 = 47823;
 
-fn http_thread(hwnd: HWND) {
-    let listener = match std::net::TcpListener::bind(("127.0.0.1", HTTP_PORT)) {
-        Ok(l) => l,
-        Err(_) => return,
-    };
+fn port_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("lyric-relay-port.txt")
+}
+
+/// 绑定回环监听：优先固定端口，失败则让系统分配空闲端口
+fn bind_listener() -> Option<(std::net::TcpListener, u16)> {
+    if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", HTTP_PORT_PREFERRED)) {
+        return Some((l, HTTP_PORT_PREFERRED));
+    }
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = l.local_addr().ok()?.port();
+    Some((l, port))
+}
+
+fn http_thread(hwnd: HWND, listener: std::net::TcpListener) {
     for stream in listener.incoming() {
         let mut s = match stream {
             Ok(s) => s,
@@ -1424,6 +1696,10 @@ fn http_thread(hwnd: HWND) {
                                     clen = v.trim().parse().unwrap_or(0);
                                 }
                             }
+                        }
+                        // 无 body（GET /ping 之类的探活请求）：立即响应，不等读超时
+                        if head_end > 0 && clen == 0 {
+                            break;
                         }
                     } else if data.len() >= head_end + clen {
                         break;
@@ -1572,6 +1848,24 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        // 单实例：插件重载 / 上次残留时不再叠加第二个覆盖窗。
+        // 已有实例在运行时，读出它实际监听的端口告诉插件，然后自己退出。
+        let mutex_name = wide("Local\\LyricRelayOverlaySingleton");
+        if OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(mutex_name.as_ptr())).is_ok() {
+            let p = std::fs::read_to_string(port_file())
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(HTTP_PORT_PREFERRED);
+            println!("PORT {}", p);
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
+        }
+        if let Ok(h) = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) {
+            // 互斥体句柄需要活到进程结束，故意不关闭
+            std::mem::forget(h);
+        }
+
         // 监控播放器主进程生命周期，播放器退出时自动退出，
         // 避免歌词覆盖窗残留在任务栏上（host.spawn 的子进程不会随父进程退出）。
         // --parent 显式指定优先，否则自动取直接父进程。
@@ -1588,7 +1882,15 @@ fn main() {
             });
         }
 
-        // 屏幕列表 -> stdout 第一行，供插件 toast 提示
+        // 端口：优先固定端口，被占用时由系统分配。实际端口先于屏幕列表输出，
+        // 插件据此拼 HTTP 地址（端口文件同时落盘，便于排查）。
+        let bound = bind_listener();
+        if let Some((_, p)) = &bound {
+            let _ = std::fs::write(port_file(), p.to_string());
+            println!("PORT {}", p);
+        }
+
+        // 屏幕列表 -> stdout，供插件 toast 提示
         let mons = enum_monitors();
         let list: Vec<String> = mons
             .iter()
@@ -1638,7 +1940,14 @@ fn main() {
         let _ = SetTimer(hwnd, TIMER_GEO, 500, None);
 
         let hw = hwnd.0 as isize;
-        std::thread::spawn(move || http_thread(HWND(hw as *mut c_void)));
+        match bound {
+            Some((listener, _)) => {
+                std::thread::spawn(move || http_thread(HWND(hw as *mut c_void), listener));
+            }
+            None => {
+                dbg_log("http bind failed");
+            }
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

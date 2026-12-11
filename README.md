@@ -2,6 +2,8 @@
 
 为 [YesPlayMusic](https://github.com/qier222/YesPlayMusic)（3.1.0+ 插件系统）编写的任务栏歌词插件。播放音乐时，在 Windows 任务栏空白区域叠加显示当前歌词，随播放进度即时切换。
 
+> 本仓库基于 [sivx95/ypm-plugin-taskbar-lyrics](https://github.com/sivx95/ypm-plugin-taskbar-lyrics) 修改：补充 Windows 11 任务栏适配、浅色任务栏配色、字体 / 颜色设置与更通用的多机型定位逻辑。
+
 ## 特性
 
 - 精确贴合任务栏空白区：UIA 实测按钮后按水平连续性分簇（不依赖按钮语言/类名），自动避开开始按钮、任务图标、两侧独立小组件（Win11 天气、Win10 新闻和兴趣）与托盘；同时并集经典 HWND 结构，兼容 ExplorerPatcher / StartAllBack 等替换壳
@@ -18,7 +20,7 @@
 ## 安装
 
 1. 打开 YesPlayMusic → 设置 → 插件 → 「安装插件」
-2. 粘贴本仓库地址 `github.com/sivx95/ypm-plugin-taskbar-lyrics`，YPM 会自动下载最新 Release 的 zip 附件安装
+2. 粘贴本仓库地址 `github.com/Lzaske/ypm-plugin-taskbar-lyrics`，YPM 会自动下载最新 Release 的 zip 附件安装
 
 也可以从 [Releases](../../releases) 下载 zip 后走「从本地文件夹安装…」。
 

@@ -1,0 +1,82 @@
+# 打 tag（v*）自动构建渲染端 + 打包插件 zip + 发布 Release
+# 手动触发（workflow_dispatch）只构建并上传 workflow artifact，不发布 Release。
+# 构建目标与本地一致：x86_64-pc-windows-gnu + 静态 CRT，成品不依赖 VC++ 运行库。
+name: build-and-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify plugin.json version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $declared = (Get-Content plugin.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          $tag = '${{ github.ref_name }}' -replace '^v', ''
+          Write-Host "plugin.json=$declared tag=$tag"
+          if ($declared -ne $tag) { throw "version mismatch: plugin.json=$declared, tag=$tag" }
+
+      - name: Set up MSYS2 (UCRT64) + Rust
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-rust
+
+      - name: Build renderer
+        shell: msys2 {0}
+        run: |
+          cd "$GITHUB_WORKSPACE/renderer"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --target x86_64-pc-windows-gnu
+          cp -f target/x86_64-pc-windows-gnu/release/lyric-relay.exe lyric-relay.exe
+
+      - name: Package plugin zip
+        shell: pwsh
+        run: ./package.ps1 -SkipBuild
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-zip
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $ver = $tag -replace '^v', ''
+          $zip = "dist/yesplaymusic-taskbar-lyrics-v$ver.zip"
+          if (-not (Test-Path $zip)) { throw "missing $zip" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag exists -> upload asset"
+            gh release upload $tag $zip --clobber
+          } else {
+            Write-Host "release $tag not found -> create"
+            gh release create $tag $zip --title $tag --generate-notes
+          }
+          Write-Host "release: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"

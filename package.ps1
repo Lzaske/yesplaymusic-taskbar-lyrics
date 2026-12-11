@@ -1,10 +1,16 @@
 # 打包 YPM 插件 zip：先构建渲染端，再组装 dist\yesplaymusic-taskbar-lyrics-v{version}.zip
 # zip 结构 = 插件目录本体（plugin.json 在根部 + renderer/lyric-relay.exe）
 # 注意：用 .NET ZipArchive 显式写正斜杠条目名（Compress-Archive 会写反斜杠，不合 ZIP 规范）
+param(
+    # CI 已在外部完成编译时跳过 build.ps1
+    [switch]$SkipBuild
+)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
-& (Join-Path $root "build.ps1")
+if (-not $SkipBuild) {
+    & (Join-Path $root "build.ps1")
+}
 $exe = Join-Path $root "renderer\lyric-relay.exe"
 if (-not (Test-Path $exe)) { Write-Error "缺少 $exe，请先运行 build.ps1"; exit 1 }
 

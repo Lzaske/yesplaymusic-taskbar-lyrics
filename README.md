@@ -20,7 +20,7 @@
 ## 安装
 
 1. 打开 YesPlayMusic → 设置 → 插件 → 「安装插件」
-2. 粘贴本仓库地址 `github.com/Lzaske/ypm-plugin-taskbar-lyrics`，YPM 会自动下载最新 Release 的 zip 附件安装
+2. 粘贴本仓库地址 `github.com/Lzaske/yesplaymusic-taskbar-lyrics`，YPM 会自动下载最新 Release 的 zip 附件安装
 
 也可以从 [Releases](../../releases) 下载 zip 后走「从本地文件夹安装…」。
 
@@ -44,7 +44,7 @@
 
 ```powershell
 .\build.ps1      # 编译渲染端 -> renderer\lyric-relay.exe
-.\package.ps1    # 构建并打包 -> dist\ypm-plugin-taskbar-lyrics-v{version}.zip
+.\package.ps1    # 构建并打包 -> dist\yesplaymusic-taskbar-lyrics-v{version}.zip
 ```
 
 `package.ps1` 产出的 zip 即 YPM 插件安装包（`plugin.json` 在根部，含 `renderer/lyric-relay.exe`），发布时作为 GitHub Release 附件上传即可。

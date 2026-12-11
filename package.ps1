@@ -1,4 +1,4 @@
-# 打包 YPM 插件 zip：先构建渲染端，再组装 dist\ypm-plugin-taskbar-lyrics-v{version}.zip
+# 打包 YPM 插件 zip：先构建渲染端，再组装 dist\yesplaymusic-taskbar-lyrics-v{version}.zip
 # zip 结构 = 插件目录本体（plugin.json 在根部 + renderer/lyric-relay.exe）
 # 注意：用 .NET ZipArchive 显式写正斜杠条目名（Compress-Archive 会写反斜杠，不合 ZIP 规范）
 $ErrorActionPreference = "Stop"
@@ -10,7 +10,7 @@ if (-not (Test-Path $exe)) { Write-Error "缺少 $exe，请先运行 build.ps1";
 
 $ver = ([System.IO.File]::ReadAllText((Join-Path $root "plugin.json"), [System.Text.Encoding]::UTF8) | ConvertFrom-Json).version
 $dist = Join-Path $root "dist"
-$zip = Join-Path $dist "ypm-plugin-taskbar-lyrics-v$ver.zip"
+$zip = Join-Path $dist "yesplaymusic-taskbar-lyrics-v$ver.zip"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 if (Test-Path $zip) { Remove-Item $zip -Force }
 

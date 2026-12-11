@@ -1,10 +1,10 @@
 {
   "id": "taskbar-lyrics",
   "name": "任务栏歌词",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "任务栏歌词：随 YesPlayMusic 自动启停，把播放页歌词以列滚动方式贴到任务栏覆盖条，当前行居中高亮，支持翻译行与单/双行模式。",
   "author": "Taskbar Lyrics",
-  "repository": "https://github.com/Lzaske/ypm-plugin-taskbar-lyrics",
+  "repository": "https://github.com/Lzaske/yesplaymusic-taskbar-lyrics",
   "icon": "icon.png",
   "minAppVersion": "3.1.0",
   "main": "index.js",

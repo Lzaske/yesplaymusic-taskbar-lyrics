@@ -24,7 +24,9 @@
 1. 打开 YesPlayMusic → 设置 → 插件 → 「安装插件」
 2. 粘贴本仓库地址 `github.com/Lzaske/yesplaymusic-taskbar-lyrics`，YPM 会自动下载最新 Release 的 zip 附件安装
 
-也可以从 [Releases](../../releases) 下载 zip 后走「从本地文件夹安装…」。
+也可以从 [Releases](../../releases) 下载 zip 后走「从 .zip 文件安装…」（或解压后走「从本地文件夹安装…」）。
+
+> 如果通过仓库地址安装时提示 GitHub 请求过于频繁（匿名 API 限流），请直接下载 Release zip 走「从 .zip 文件安装…」；插件清单 `plugin.json` 必须为 UTF-8（无 BOM）。
 
 > 首次使用：本插件会启动内置渲染进程 `renderer/lyric-relay.exe`，安装或加载时请在权限弹窗勾选「允许运行本机程序」，然后重新加载插件。
 
@@ -56,6 +58,8 @@
 ```
 
 `package.ps1` 产出的 zip 即 YPM 插件安装包（`plugin.json` 在根部，含 `renderer/lyric-relay.exe`）。
+
+> `plugin.json` 必须是 UTF-8（无 BOM）：YesPlayMusic 3.2+ 用 Go 的 `encoding/json` 读取清单，带 BOM 会被判为无效 JSON，表现为无法导入、或插件不加载。`package.ps1` 与 CI 都会校验这一点。
 
 推一个 `v*` 标签即可触发 GitHub Actions 自动构建、打包并发布 Release（见 `.github/workflows/release.yml`）；工作流会校验 `plugin.json` 的版本与标签一致，也可在 Actions 页面手动触发，只产出构建产物、不发布。
 

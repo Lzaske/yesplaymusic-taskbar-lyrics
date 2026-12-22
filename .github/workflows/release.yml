@@ -23,6 +23,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate plugin.json (UTF-8 no BOM, valid manifest)
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("plugin.json")
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw "plugin.json must be UTF-8 without BOM: YesPlayMusic 3.2+ rejects a BOM (invalid character 'ï')"
+          }
+          $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+          $m = $text | ConvertFrom-Json
+          if ($m.id -notmatch '^[a-z0-9][a-z0-9._-]{0,63}$') { throw "invalid plugin id: $($m.id)" }
+          if (-not $m.name -or -not $m.version -or -not $m.main) { throw "plugin.json missing name/version/main" }
+          foreach ($f in @($m.main, $m.icon)) {
+            if ($f -and -not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "plugin.json references missing file: $f" }
+          }
+          if ($m.permissions.player) {
+            foreach ($p in $m.permissions.player) {
+              if ($p -notin @('state', 'lyrics', 'control')) { throw "invalid player permission: $p" }
+            }
+          }
+          Write-Host "plugin.json ok: $($m.id) v$($m.version) (UTF-8 no BOM)"
+
       - name: Verify plugin.json version matches tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh

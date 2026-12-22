@@ -8,13 +8,39 @@ param(
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
+# 校验 plugin.json：YesPlayMusic 3.2+ 用 Go encoding/json 解析清单，带 UTF-8 BOM
+# 会被判为无效 JSON（invalid character 'ï'），导致无法导入或加载，所以这里强制无 BOM。
+$manifestPath = Join-Path $root "plugin.json"
+$manifestBytes = [System.IO.File]::ReadAllBytes($manifestPath)
+if ($manifestBytes.Length -ge 3 -and $manifestBytes[0] -eq 0xEF -and $manifestBytes[1] -eq 0xBB -and $manifestBytes[2] -eq 0xBF) {
+    throw "plugin.json must be UTF-8 without BOM (YesPlayMusic 3.2+ rejects a BOM)"
+}
+try {
+    $manifestText = [System.Text.UTF8Encoding]::new($false, $true).GetString($manifestBytes)
+    $manifest = $manifestText | ConvertFrom-Json
+} catch {
+    throw "plugin.json is not valid UTF-8 JSON: $($_.Exception.Message)"
+}
+if (-not $manifest.id -or -not $manifest.name -or -not $manifest.version -or -not $manifest.main) {
+    throw "plugin.json is missing required fields (id/name/version/main)"
+}
+if ($manifest.id -notmatch '^[a-z0-9][a-z0-9._-]{0,63}$') {
+    throw "plugin.json has invalid id: $($manifest.id)"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $root $manifest.main) -PathType Leaf)) {
+    throw "plugin.json main file not found: $($manifest.main)"
+}
+if ($manifest.icon -and -not (Test-Path -LiteralPath (Join-Path $root $manifest.icon) -PathType Leaf)) {
+    throw "plugin.json icon file not found: $($manifest.icon)"
+}
+
 if (-not $SkipBuild) {
     & (Join-Path $root "build.ps1")
 }
 $exe = Join-Path $root "renderer\lyric-relay.exe"
 if (-not (Test-Path $exe)) { Write-Error "缺少 $exe，请先运行 build.ps1"; exit 1 }
 
-$ver = ([System.IO.File]::ReadAllText((Join-Path $root "plugin.json"), [System.Text.Encoding]::UTF8) | ConvertFrom-Json).version
+$ver = $manifest.version
 $dist = Join-Path $root "dist"
 $zip = Join-Path $dist "yesplaymusic-taskbar-lyrics-v$ver.zip"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
